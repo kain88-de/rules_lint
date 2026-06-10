@@ -14,6 +14,12 @@ filegroup(
     tags = ["lint-with-psscriptanalyzer"],
 )
 
+filegroup(
+    name = "fixable",
+    srcs = ["fixable.ps1"],
+    tags = ["lint-with-psscriptanalyzer"],
+)
+
 # bad.ps1 triggers violations — expect exit code 1
 ps_script_analyzer_test(
     name = "ps_script_analyzer_violations_test",
