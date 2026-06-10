@@ -25,7 +25,8 @@ filegroup(
 ```
 """
 
-load("//lint/private:lint_aspect.bzl", "LintOptionsInfo", "filter_srcs", "noop_lint_action", "output_files", "should_visit")
+load("//lint/private:lint_aspect.bzl", "LintOptionsInfo", "filter_srcs", "noop_lint_action", "output_files", "patch_and_output_files", "should_visit")
+load("//lint/private:patcher_action.bzl", "patcher_attrs", "run_patcher")
 
 _MNEMONIC = "AspectRulesLintPSScriptAnalyzer"
 
@@ -39,22 +40,69 @@ def _ps_script_analyzer_aspect_impl(target, ctx):
         return []
 
     files_to_lint = _ps_files(filter_srcs(ctx.rule))
-    outputs, info = output_files(_MNEMONIC, target, ctx)
+
+    if ctx.attr._options[LintOptionsInfo].fix:
+        outputs, info = patch_and_output_files(_MNEMONIC, target, ctx)
+    else:
+        outputs, info = output_files(_MNEMONIC, target, ctx)
 
     if len(files_to_lint) == 0:
         noop_lint_action(ctx, outputs)
         return [info]
 
-    wrapper = ctx.file._wrapper
-    pwsh = ctx.file._pwsh
+    pwsh = ctx.executable._pwsh
     pssa_files = ctx.files._psscriptanalyzer
-    sarif_files = ctx.files._converttosarif
 
     pssa_matches = [f for f in pssa_files if f.basename == "PSScriptAnalyzer.psd1"]
     if not pssa_matches:
         fail("PSScriptAnalyzer.psd1 not found in the psscriptanalyzer filegroup. " +
              "Ensure the http_archive for @psscriptanalyzer points to a PSScriptAnalyzer nupkg.")
     pssa_psd1 = pssa_matches[0]
+
+    if ctx.attr._options[LintOptionsInfo].fix:
+        fix_wrapper = ctx.file._fix_wrapper
+        fix_args = [
+            "-NonInteractive",
+            "-File",
+            fix_wrapper.path,
+            "-PssaPsd1",
+            "./" + pssa_psd1.path,
+        ]
+        if ctx.file._config_file:
+            fix_args += ["-Settings", "./" + ctx.file._config_file.path]
+        fix_args += [f.path for f in files_to_lint]
+
+        fix_inputs = files_to_lint + pssa_files + [fix_wrapper]
+        if ctx.file._config_file:
+            fix_inputs = fix_inputs + [ctx.file._config_file]
+
+        run_patcher(
+            ctx,
+            ctx.executable,
+            inputs = fix_inputs,
+            args = fix_args,
+            files_to_diff = [f.path for f in files_to_lint],
+            patch_out = outputs.patch,
+            tools = [pwsh],
+            stdout = outputs.human.out,
+            exit_code = outputs.human.exit_code,
+            mnemonic = _MNEMONIC,
+            progress_message = "Fixing %{label} with PSScriptAnalyzer",
+        )
+
+        # Machine-readable outputs are not produced in fix mode; create empty files
+        # so Bazel has a generating action for every declared output.
+        machine_outs = [outputs.machine.out]
+        machine_cmd = "touch {out}".format(out = outputs.machine.out.path)
+        if outputs.machine.exit_code:
+            machine_outs.append(outputs.machine.exit_code)
+            machine_cmd += " && echo 0 > {ec}".format(ec = outputs.machine.exit_code.path)
+        ctx.actions.run_shell(inputs = [], outputs = machine_outs, command = machine_cmd)
+
+        return [info]
+
+    wrapper = ctx.file._wrapper
+    sarif_files = ctx.files._converttosarif
 
     sarif_matches = [f for f in sarif_files if f.basename == "ConvertToSARIF.psd1"]
     if not sarif_matches:
@@ -130,7 +178,7 @@ def lint_ps_script_analyzer_aspect(
     """
     return aspect(
         implementation = _ps_script_analyzer_aspect_impl,
-        attrs = {
+        attrs = patcher_attrs | {
             "_options": attr.label(
                 default = "//lint:options",
                 providers = [LintOptionsInfo],
@@ -138,6 +186,7 @@ def lint_ps_script_analyzer_aspect(
             "_pwsh": attr.label(
                 default = binary,
                 allow_single_file = True,
+                executable = True,
                 cfg = "exec",
             ),
             "_psscriptanalyzer": attr.label(
@@ -154,6 +203,10 @@ def lint_ps_script_analyzer_aspect(
             ),
             "_wrapper": attr.label(
                 default = "@aspect_rules_lint//lint:ps_script_analyzer_wrapper.ps1",
+                allow_single_file = True,
+            ),
+            "_fix_wrapper": attr.label(
+                default = "@aspect_rules_lint//lint:ps_script_analyzer_fix_wrapper.ps1",
                 allow_single_file = True,
             ),
             "_rule_kinds": attr.string_list(
